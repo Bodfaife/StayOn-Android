@@ -2,7 +2,9 @@ package com.stayon.app
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Button
 import android.widget.TextView
 import android.widget.LinearLayout
@@ -24,6 +26,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (prefs.getBoolean("pending_enable", false) && Settings.System.canWrite(this)) {
+            prefs.edit().putBoolean("pending_enable", false).apply()
+            enableStayOn()
+        }
         updateUi()
     }
 
@@ -64,7 +70,7 @@ class MainActivity : Activity() {
             setOnClickListener { toggleService() }
         }
         val note = TextView(this).apply {
-            text = "When enabled, StayOn keeps the display awake even when you switch to other apps. It does not prevent you from locking the phone manually."
+            text = "When enabled, StayOn temporarily sets your screen timeout to its maximum and keeps the display awake. Your previous timeout is restored when you turn StayOn off."
             textSize = 13f
             setTextColor(Color.rgb(170, 180, 174))
             gravity = Gravity.CENTER
@@ -80,19 +86,67 @@ class MainActivity : Activity() {
     }
 
     private fun toggleService() {
-        val active = prefs.getBoolean("active", false)
-        if (active) {
-            stopService(Intent(this, ScreenAwakeService::class.java))
-            prefs.edit().putBoolean("active", false).apply()
-        } else {
-            val intent = Intent(this, ScreenAwakeService::class.java)
-            startForegroundService(intent)
-            prefs.edit().putBoolean("active", true).apply()
+        if (prefs.getBoolean("active", false)) {
+            disableStayOn()
+            return
         }
+
+        if (!Settings.System.canWrite(this)) {
+            prefs.edit().putBoolean("pending_enable", true).apply()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+            return
+        }
+        enableStayOn()
+    }
+
+    private fun enableStayOn() {
+        if (!Settings.System.canWrite(this)) {
+            updateUi()
+            return
+        }
+        if (!prefs.getBoolean("timeout_saved", false)) {
+            val original = Settings.System.getInt(
+                contentResolver,
+                Settings.System.SCREEN_OFF_TIMEOUT,
+                30000
+            )
+            prefs.edit()
+                .putInt("original_timeout", original)
+                .putBoolean("timeout_saved", true)
+                .apply()
+        }
+
+        val changed = Settings.System.putInt(
+            contentResolver,
+            Settings.System.SCREEN_OFF_TIMEOUT,
+            Int.MAX_VALUE
+        )
+        if (!changed) {
+            status.text = "COULDN'T CHANGE SCREEN TIMEOUT"
+            return
+        }
+
+        startForegroundService(Intent(this, ScreenAwakeService::class.java))
+        prefs.edit().putBoolean("active", true).apply()
+        updateUi()
+    }
+
+    private fun disableStayOn() {
+        stopService(Intent(this, ScreenAwakeService::class.java))
+        ScreenTimeoutController.restore(this)
+        prefs.edit()
+            .putBoolean("active", false)
+            .putBoolean("pending_enable", false)
+            .apply()
         updateUi()
     }
 
     private fun updateUi() {
+        if (!::status.isInitialized || !::toggle.isInitialized) return
         val active = prefs.getBoolean("active", false)
         status.text = if (active) "SCREEN AWAKE IS ON" else "SCREEN AWAKE IS OFF"
         toggle.text = if (active) "Turn screen awake OFF" else "Keep screen awake ON"
